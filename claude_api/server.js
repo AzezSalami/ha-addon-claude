@@ -22,6 +22,16 @@ const FETCH_INSTAGRAM = process.env.FETCH_INSTAGRAM === 'true';
 const INSTAGRAM_COOKIES = process.env.INSTAGRAM_COOKIES_FILE || '/config/instagram_cookies.txt';
 // Post and reel links only; yt-dlp is given a URL rebuilt from the link kind and shortcode.
 const INSTAGRAM_RE = /instagram\.com\/(?:[\w.]+\/)?(reels?|p|tv)\/([\w-]+)/gi;
+const FETCH_FACEBOOK = process.env.FETCH_FACEBOOK === 'true';
+const FACEBOOK_COOKIES = process.env.FACEBOOK_COOKIES_FILE || '/config/facebook_cookies.txt';
+// Reel and video links only. Each entry rebuilds the URL given to yt-dlp from the id it matched.
+const FACEBOOK_LINKS = [
+  [/facebook\.com\/share\/([rv])\/([\w-]+)/gi, (m) => `https://www.facebook.com/share/${m[1].toLowerCase()}/${m[2]}/`],
+  [/facebook\.com\/reel\/(\d+)/gi, (m) => `https://www.facebook.com/reel/${m[1]}`],
+  [/facebook\.com\/watch\/?\?(?:[^\s]*&)?v=(\d+)/gi, (m) => `https://www.facebook.com/watch/?v=${m[1]}`],
+  [/facebook\.com\/[\w.-]+\/videos\/(?:[^\/\s]+\/)?(\d+)/gi, (m) => `https://www.facebook.com/watch/?v=${m[1]}`],
+  [/fb\.watch\/([\w-]+)/gi, (m) => `https://fb.watch/${m[1]}/`],
+];
 // Requests under /voice/ get replies written for speaking. These replace Claude Code's own coding-focused system prompt.
 const VOICE_RULES =
   process.env.VOICE_INSTRUCTIONS ||
@@ -111,24 +121,25 @@ async function fetchCaptions(id) {
   }
 }
 
-// The caption is the text the author wrote under the post; Instagram has no subtitle track for what is said in the video.
-async function fetchInstagramCaption(kind, code) {
-  const dir = fs.mkdtempSync(join(os.tmpdir(), 'ig-'));
+// The caption is the text the author wrote under the post; these sites have no subtitle track for what is said in the video.
+// site is 'Instagram' or 'Facebook'.
+async function fetchPostCaption(url, cookiesFile, site) {
+  const dir = fs.mkdtempSync(join(os.tmpdir(), 'cap-'));
   try {
     const args = ['--skip-download', '--no-playlist', '--print', 'description'];
-    if (fs.existsSync(INSTAGRAM_COOKIES)) {
+    if (fs.existsSync(cookiesFile)) {
       // yt-dlp rewrites its cookie file, so it gets a throwaway copy.
       const copy = join(dir, 'cookies.txt');
-      fs.copyFileSync(INSTAGRAM_COOKIES, copy);
+      fs.copyFileSync(cookiesFile, copy);
       args.push('--cookies', copy);
     }
-    args.push('--', `https://www.instagram.com/${kind}/${code}/`);
+    args.push('--', url);
     const stdout = await new Promise((resolve, reject) => {
       execFile('yt-dlp', args, { timeout: 30000, cwd: dir, maxBuffer: 4 * 1024 * 1024 }, (err, out, stderr) => {
         if (!err) return resolve(out);
         let msg = String(stderr || err.message).trim().split('\n').pop();
         if (/login|log in|cookie|rate-limit|empty media|private/i.test(msg)) {
-          msg += ' (Instagram usually needs a login: see "Instagram links" in the add-on documentation)';
+          msg += ` (${site} may need a login: see "${site} links" in the add-on documentation)`;
         }
         reject(new Error(msg));
       });
@@ -141,8 +152,8 @@ async function fetchInstagramCaption(kind, code) {
   }
 }
 
-// Claude cannot watch video, so the captions of any YouTube links, and the post captions of any Instagram links,
-// found in the prompt are appended to it.
+// Claude cannot watch video, so the captions of any YouTube links, and the post captions of any Instagram or Facebook
+// links, found in the prompt are appended to it.
 async function withTranscripts(prompt) {
   const jobs = [];
   if (FETCH_CAPTIONS) {
@@ -153,7 +164,16 @@ async function withTranscripts(prompt) {
   if (FETCH_INSTAGRAM) {
     for (const m of prompt.matchAll(INSTAGRAM_RE)) {
       const kind = m[1].toLowerCase() === 'reels' ? 'reel' : m[1].toLowerCase();
-      jobs.push({ key: `ig:${m[2]}`, url: `https://www.instagram.com/${kind}/${m[2]}/`, what: 'Caption', run: () => fetchInstagramCaption(kind, m[2]) });
+      const url = `https://www.instagram.com/${kind}/${m[2]}/`;
+      jobs.push({ key: `ig:${m[2]}`, url, what: 'Caption', run: () => fetchPostCaption(url, INSTAGRAM_COOKIES, 'Instagram') });
+    }
+  }
+  if (FETCH_FACEBOOK) {
+    for (const [re, build] of FACEBOOK_LINKS) {
+      for (const m of prompt.matchAll(re)) {
+        const url = build(m);
+        jobs.push({ key: `fb:${m[m.length - 1]}`, url, what: 'Caption', run: () => fetchPostCaption(url, FACEBOOK_COOKIES, 'Facebook') });
+      }
     }
   }
   const unique = [...new Map(jobs.map((j) => [j.key, j])).values()].slice(0, MAX_VIDEOS);
