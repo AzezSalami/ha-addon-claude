@@ -1,5 +1,5 @@
 name: Claude API
-version: "0.10.0"
+version: "0.11.0"
 slug: claude_api
 description: Local HTTP API in front of the Claude Code CLI, using your own Claude Pro login.
 url: https://github.com/AzezSalami/ha-addon-claude
@@ -23,6 +23,7 @@ options:
   fetch_youtube_captions: true
   caption_languages: "en.*"
   fetch_instagram_captions: true
+  fetch_facebook_captions: true
   clean_json_replies: true
   log_requests: "off"
   voice_instructions: ""
@@ -36,6 +37,7 @@ schema:
   fetch_youtube_captions: bool
   caption_languages: str
   fetch_instagram_captions: bool
+  fetch_facebook_captions: bool
   clean_json_replies: bool
   log_requests: list(off|summary|full)
   voice_instructions: str?

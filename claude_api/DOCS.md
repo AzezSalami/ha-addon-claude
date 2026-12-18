@@ -54,7 +54,7 @@ writes it, not all at once at the end. The first words arrive after the Claude C
 - Closing the connection stops the Claude process.
 - A request that asks for JSON (for example Tandoor's recipe import) is not streamed live, because the reply has to be
   cleaned up as a whole first. With `stream: true` such a client still gets a valid event stream, but it arrives in one go.
-- A request containing a YouTube or Instagram link starts streaming after the transcript or caption has been fetched.
+- A request containing a YouTube, Instagram or Facebook link starts streaming after the transcript or caption has been fetched.
 - `/v1/ask` does not stream.
 
 ## Voice assistants
@@ -109,7 +109,7 @@ endpoint. Up to 3 videos per request, and each transcript is cut at 60,000 chara
   example `de.*,en.*`).
 - Manual and auto-generated captions are both used. A video with no captions at all gets a note saying so, and Claude is
   not given a transcript.
-- This part covers YouTube only; see "Instagram links" below for Instagram. YouTube sometimes blocks `yt-dlp` from server addresses, and the tool needs updating
+- This part covers YouTube only; see "Instagram links" and "Facebook links" below for those. YouTube sometimes blocks `yt-dlp` from server addresses, and the tool needs updating
   from time to time: rebuilding the add-on installs the latest version.
 - Claude only sees what is said, not what is shown on screen.
 
@@ -130,6 +130,17 @@ to Claude and shown in the add-on log, and Claude is not given a made-up caption
    from the File editor or Samba add-ons). The add-on uses it automatically if it exists, and never modifies it.
 
 The cookie file is a copy of a logged-in session: keep it private, and delete it to stop using it.
+
+## Facebook links
+
+When a prompt contains a Facebook reel or video link and `fetch_facebook_captions` is on (the default), the add-on reads
+the post's **caption** with `yt-dlp` and appends it to the prompt, the same way as for Instagram. Supported links:
+`facebook.com/share/r/...` and `/share/v/...` (the links the Share button gives), `/reel/...`, `/watch/?v=...`,
+`/<page>/videos/...` and `fb.watch/...`.
+
+- Only the text under the post is read, not what is said in the video.
+- Public reels normally work without a login. For posts that need one, save cookies exported from a throwaway account
+  as `facebook_cookies.txt` in the add-on config folder, following the same steps as for Instagram.
 
 ## JSON replies
 
