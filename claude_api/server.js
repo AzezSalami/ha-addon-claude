@@ -279,16 +279,18 @@ function attachRequestLog(req, res) {
 
 async function runClaude(opts) {
   let prompt = await withTranscripts(opts.prompt);
-  const asksForJson = CLEAN_JSON && !opts.voice && JSON_REQUEST_RE.test(`${opts.system || ''}\n${opts.prompt}`);
+  // Tool requests and voice requests are never treated as JSON requests: their replies are read by the tool parser or spoken.
+  const asksForJson = CLEAN_JSON && !opts.voice && !opts.tools && JSON_REQUEST_RE.test(`${opts.system || ''}\n${opts.prompt}`);
   if (asksForJson) {
     prompt += `\n\n${JSON_RULE}${RECIPE_REQUEST_RE.test(opts.prompt) ? ` ${RECIPE_RULE}` : ''}`;
   }
+  if (opts.tools) prompt += `\n\n${TOOL_REMINDER}`;
   if (LOG_MODE === 'full') logBlock('  prompt sent to claude' + (opts.system ? ` (system: ${opts.system.length} chars)` : ''), prompt);
   // JSON replies are tidied as a whole, so they cannot be streamed live: the caller then gets the finished reply.
   const onDelta = asksForJson ? undefined : opts.onDelta;
   const out = await spawnClaude({ ...opts, prompt, onDelta });
   if (LOG_MODE === 'full') logBlock('  raw reply from claude', out.result);
-  if (!out.streamed && !opts.voice && CLEAN_JSON && typeof out.result === 'string') {
+  if (!out.streamed && !opts.voice && !opts.tools && CLEAN_JSON && typeof out.result === 'string') {
     const tidy = tidyJson(out.result, asksForJson);
     if (tidy !== out.result) {
       log('JSON reply tidied (removed code fence or unwrapped single-item array)');
@@ -419,6 +421,150 @@ function flattenTurns(turns) {
   return turns.map((t) => `${t.role}: ${t.text}`).join('\n\n') + '\n\nAssistant:';
 }
 
+// Tool calling. The CLI cannot be given a client's tools, so they are described in the system prompt and Claude asks
+// for a call by writing <tool_call>{"name": ..., "arguments": {...}}</tool_call>. That text is turned into the client's
+// own tool-call format, and the results the client sends back are shown to Claude as <tool_result> blocks.
+const TOOL_OPEN = '<tool_call>';
+const TOOL_CALL_RE = /<tool_call>\s*([\s\S]*?)\s*(?:<\/tool_call>|$)/g;
+const TOOL_REMINDER =
+  '[Tools] If this needs a tool, reply only with <tool_call> blocks as described in your instructions. ' +
+  'Otherwise answer normally.';
+
+// Accepts OpenAI ({type: "function", function: {...}}) and Anthropic ({name, input_schema}) tool definitions.
+function normalizeTools(list, choice) {
+  if (!Array.isArray(list) || list.length === 0) return null;
+  if (choice === 'none' || (choice && choice.type === 'none')) return null;
+  const tools = list
+    .map((t) => {
+      if (t && t.type === 'function' && t.function) {
+        return { name: t.function.name, description: t.function.description || '', parameters: t.function.parameters || {} };
+      }
+      if (t && t.name && t.input_schema) return { name: t.name, description: t.description || '', parameters: t.input_schema };
+      return null;
+    })
+    .filter((t) => t && typeof t.name === 'string' && t.name);
+  return tools.length ? tools : null;
+}
+
+// The tool the client insists on, if any: OpenAI "required" / {function: {name}}, Anthropic {type: "any"} / {type: "tool"}.
+function forcedTool(choice) {
+  if (choice === 'required' || (choice && choice.type === 'any')) return '*';
+  if (choice && choice.type === 'function' && choice.function) return choice.function.name;
+  if (choice && choice.type === 'tool') return choice.name;
+  return null;
+}
+
+function toolPrompt(tools, choice) {
+  const list = tools
+    .map((t) => `- ${t.name}: ${t.description || '(no description)'}\n  arguments (JSON schema): ${JSON.stringify(t.parameters)}`)
+    .join('\n');
+  const forced = forcedTool(choice);
+  return [
+    '# Tools',
+    'You can take actions and look things up with these tools:',
+    list,
+    'To use a tool, reply with one block per call, for example:',
+    '<tool_call>{"name": "ToolName", "arguments": {"argument": "value"}}</tool_call>',
+    'Write nothing else in that reply: the blocks are run by the system and are never shown or read aloud. Use only the ' +
+      'tools listed above, with arguments that match their schema. The results come back to you in <tool_result> ' +
+      'blocks; then answer the user, or call more tools if needed. Never say an action was done before you have seen ' +
+      'its result. When no tool is needed, answer normally without any <tool_call> block.',
+    forced === '*' ? 'For this request you must call at least one tool.' : forced ? `For this request you must call the ${forced} tool.` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+function toolCallText(name, args) {
+  return `${TOOL_OPEN}${JSON.stringify({ name, arguments: args || {} })}</tool_call>`;
+}
+
+function toolResultText(name, text, isError) {
+  return `<tool_result name="${name}"${isError ? ' error="true"' : ''}>${text}</tool_result>`;
+}
+
+function parseArgs(value) {
+  let args = value;
+  if (typeof args === 'string') {
+    try {
+      args = JSON.parse(args);
+    } catch {
+      args = {};
+    }
+  }
+  return args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+}
+
+// Splits a reply into the text before the first <tool_call> and the calls themselves. Calls to unknown tools, or whose
+// JSON cannot be read even after repair, are dropped and logged.
+function splitToolCalls(text, tools) {
+  const at = text.indexOf(TOOL_OPEN);
+  if (at < 0) return { text, calls: [] };
+  const names = new Map(tools.map((t) => [t.name.toLowerCase(), t.name]));
+  const calls = [];
+  for (const m of text.slice(at).matchAll(TOOL_CALL_RE)) {
+    const raw = m[1].replace(/^```(?:json)?\s*|\s*```$/g, '');
+    let call;
+    try {
+      call = JSON.parse(raw);
+    } catch {
+      try {
+        call = JSON.parse(repairJson(raw));
+      } catch {
+        log(`ignored a tool call that is not valid JSON: ${raw.slice(0, 200)}`);
+        continue;
+      }
+    }
+    const name = call && names.get(String(call.name || '').toLowerCase());
+    if (!name) {
+      log(`ignored a call to unknown tool ${call && call.name}`);
+      continue;
+    }
+    calls.push({ name, arguments: parseArgs(call.arguments ?? call.input ?? call.parameters) });
+  }
+  const before = text.slice(0, at).trim();
+  if (calls.length === 0) {
+    log('the reply asked for tools, but none of the calls could be used');
+    return { text: before || "Sorry, I couldn't do that.", calls: [] };
+  }
+  return { text: before, calls };
+}
+
+// Passes streamed text on to `write`. With tools, it stops at the first <tool_call> (and holds back anything that may
+// be the start of one), so call blocks are never sent as text. rest(final) is whatever of the final text was not sent.
+function textStream(filterTools, write) {
+  let held = '';
+  let sent = '';
+  let stopped = false;
+  return {
+    onDelta(text) {
+      if (stopped) return;
+      let emit = text;
+      if (filterTools) {
+        held += text;
+        const at = held.indexOf(TOOL_OPEN);
+        if (at >= 0) {
+          emit = held.slice(0, at);
+          stopped = true;
+          held = '';
+        } else {
+          let keep = Math.min(TOOL_OPEN.length - 1, held.length);
+          while (keep > 0 && !TOOL_OPEN.startsWith(held.slice(-keep))) keep--;
+          emit = held.slice(0, held.length - keep);
+          held = held.slice(held.length - keep);
+        }
+      }
+      if (emit) {
+        sent += emit;
+        write(emit);
+      }
+    },
+    rest(final) {
+      return final.startsWith(sent) ? final.slice(sent.length) : '';
+    },
+  };
+}
+
 const voiceSessions = new Map();
 
 function activeVoiceSession(key) {
@@ -429,27 +575,33 @@ function activeVoiceSession(key) {
 }
 
 // Plain requests send the whole history they were given. Voice requests continue the stored CLI session while it is
-// fresh, sending only the newest user message, so the conversation survives clients that forget or send no history.
-async function converse({ turns, system, model, voiceKey, onDelta, signal }) {
-  if (!voiceKey) return runClaude({ prompt: flattenTurns(turns), system, model, onDelta, signal });
+// fresh, sending only what came after Claude's last turn (the new question, or the results of the tools it called), so
+// the conversation survives clients that forget or send no history.
+async function converse({ turns, system, model, voiceKey, onDelta, signal, tools, toolChoice }) {
+  const fullSystem = (base) => [base, system, tools && toolPrompt(tools, toolChoice)].filter(Boolean).join('\n\n');
+  const hasTools = Boolean(tools);
+  if (!voiceKey) {
+    return runClaude({ prompt: flattenTurns(turns), system: fullSystem(), model, onDelta, signal, tools: hasTools });
+  }
 
   let spoke = false;
   const opts = {
-    system: [VOICE_RULES, system].filter(Boolean).join('\n\n'),
+    system: fullSystem(VOICE_RULES),
     model,
     signal,
     voice: true,
+    tools: hasTools,
     onDelta: onDelta && ((text) => {
       spoke = true;
       onDelta(text);
     }),
   };
   const sessionId = activeVoiceSession(voiceKey);
-  const latest = [...turns].reverse().find((t) => t.role === 'User');
+  const newTurns = turns.slice(turns.map((t) => t.role).lastIndexOf('Assistant') + 1);
   let out;
-  if (sessionId && latest) {
+  if (sessionId && newTurns.length) {
     try {
-      out = await runClaude({ ...opts, prompt: latest.text, sessionId });
+      out = await runClaude({ ...opts, prompt: flattenTurns(newTurns), sessionId });
     } catch (e) {
       if (spoke || e.name === 'AbortError') throw e;
       log(`could not continue voice session, starting a new one: ${e.message}`);
@@ -477,13 +629,27 @@ async function chatCompletions(req, res, body) {
   }
   const systems = [];
   const turns = [];
+  const toolNames = new Map();
   for (const m of body.messages) {
-    const text = contentText(m.content);
-    if (m.role === 'system' || m.role === 'developer') systems.push(text);
-    else turns.push({ role: m.role === 'assistant' ? 'Assistant' : 'User', text });
+    if (m.role === 'system' || m.role === 'developer') {
+      systems.push(contentText(m.content));
+    } else if (m.role === 'tool' || m.role === 'function') {
+      const name = m.name || toolNames.get(m.tool_call_id) || 'tool';
+      turns.push({ role: 'Tool', text: toolResultText(name, contentText(m.content)) });
+    } else if (m.role === 'assistant') {
+      const calls = (Array.isArray(m.tool_calls) ? m.tool_calls : []).map((c) => {
+        const fn = c.function || {};
+        toolNames.set(c.id, fn.name);
+        return toolCallText(fn.name, parseArgs(fn.arguments));
+      });
+      turns.push({ role: 'Assistant', text: [contentText(m.content), ...calls].filter(Boolean).join('\n') });
+    } else {
+      turns.push({ role: 'User', text: contentText(m.content) });
+    }
   }
   const wantsJson = body.response_format && body.response_format.type !== 'text';
   if (wantsJson) systems.push('Respond with only valid JSON, no markdown fences and no commentary.');
+  const tools = normalizeTools(body.tools, body.tool_choice);
 
   const id = `chatcmpl-${crypto.randomBytes(8).toString('hex')}`;
   const created = Math.floor(Date.now() / 1000);
@@ -501,6 +667,10 @@ async function chatCompletions(req, res, body) {
     res.write(chunk({ role: 'assistant', content: '' }, null));
   };
   if (body.stream) res.on('close', () => !res.writableFinished && abort.abort());
+  const stream = textStream(Boolean(tools), (text) => {
+    begin();
+    res.write(chunk({ content: text }, null));
+  });
 
   const out = await schedule(() =>
     converse({
@@ -509,9 +679,20 @@ async function chatCompletions(req, res, body) {
       model: cliModel(body.model),
       voiceKey: req.voice ? String(body.user || 'default') : null,
       signal: abort.signal,
-      onDelta: body.stream ? (text) => { begin(); res.write(chunk({ content: text }, null)); } : undefined,
+      tools,
+      toolChoice: body.tool_choice,
+      onDelta: body.stream ? stream.onDelta : undefined,
     })
   );
+
+  const { text, calls } = tools ? splitToolCalls(out.result, tools) : { text: out.result, calls: [] };
+  const toolCalls = calls.map((c) => ({
+    id: `call_${crypto.randomBytes(12).toString('hex')}`,
+    type: 'function',
+    function: { name: c.name, arguments: JSON.stringify(c.arguments) },
+  }));
+  if (toolCalls.length) log(`tool calls: ${calls.map((c) => `${c.name} ${JSON.stringify(c.arguments)}`).join(', ')}`);
+  const finish = toolCalls.length ? 'tool_calls' : 'stop';
 
   const usage = {
     prompt_tokens: (out.usage && out.usage.input_tokens) || 0,
@@ -521,8 +702,10 @@ async function chatCompletions(req, res, body) {
 
   if (body.stream) {
     begin();
-    if (!out.streamed) res.write(chunk({ content: out.result }, null));
-    res.write(chunk({}, 'stop'));
+    const rest = stream.rest(text);
+    if (rest) res.write(chunk({ content: rest }, null));
+    if (toolCalls.length) res.write(chunk({ tool_calls: toolCalls.map((c, index) => ({ index, ...c })) }, null));
+    res.write(chunk({}, finish));
     if (body.stream_options && body.stream_options.include_usage) {
       res.write(`data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model, choices: [], usage })}\n\n`);
     }
@@ -530,14 +713,9 @@ async function chatCompletions(req, res, body) {
     return;
   }
 
-  send(res, 200, {
-    id,
-    object: 'chat.completion',
-    created,
-    model,
-    choices: [{ index: 0, message: { role: 'assistant', content: out.result }, finish_reason: 'stop' }],
-    usage,
-  });
+  const message = { role: 'assistant', content: toolCalls.length && !text ? null : text };
+  if (toolCalls.length) message.tool_calls = toolCalls;
+  send(res, 200, { id, object: 'chat.completion', created, model, choices: [{ index: 0, message, finish_reason: finish }], usage });
 }
 
 function anthropicError(res, status, message) {
@@ -549,7 +727,23 @@ async function anthropicMessages(req, res, body) {
   if (!Array.isArray(body.messages) || body.messages.length === 0) {
     return anthropicError(res, 400, 'messages (array) is required');
   }
-  const turns = body.messages.map((m) => ({ role: m.role === 'assistant' ? 'Assistant' : 'User', text: contentText(m.content) }));
+  const toolNames = new Map();
+  const turns = body.messages.map((m) => {
+    const blocks = typeof m.content === 'string' ? [m.content] : Array.isArray(m.content) ? m.content : [];
+    const parts = blocks.map((b) => {
+      if (typeof b === 'string') return b;
+      if (!b) return '';
+      if (b.type === 'text') return b.text;
+      if (b.type === 'tool_use') {
+        toolNames.set(b.id, b.name);
+        return toolCallText(b.name, b.input);
+      }
+      if (b.type === 'tool_result') return toolResultText(toolNames.get(b.tool_use_id) || 'tool', contentText(b.content), b.is_error);
+      return '';
+    });
+    return { role: m.role === 'assistant' ? 'Assistant' : 'User', text: parts.filter(Boolean).join('\n') };
+  });
+  const tools = normalizeTools(body.tools, body.tool_choice);
 
   const id = `msg_${crypto.randomBytes(12).toString('hex')}`;
   const model = body.model || 'claude';
@@ -558,6 +752,7 @@ async function anthropicMessages(req, res, body) {
   // Streaming: the response starts when the first text arrives (or when a buffered JSON reply is ready).
   const abort = new AbortController();
   let begun = false;
+  let textOpen = false;
   const begin = () => {
     if (begun) return;
     begun = true;
@@ -565,9 +760,18 @@ async function anthropicMessages(req, res, body) {
     ev('message_start', {
       message: { id, type: 'message', role: 'assistant', model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } },
     });
+  };
+  const openText = () => {
+    begin();
+    if (textOpen) return;
+    textOpen = true;
     ev('content_block_start', { index: 0, content_block: { type: 'text', text: '' } });
   };
   if (body.stream) res.on('close', () => !res.writableFinished && abort.abort());
+  const stream = textStream(Boolean(tools), (text) => {
+    openText();
+    ev('content_block_delta', { index: 0, delta: { type: 'text_delta', text } });
+  });
 
   const out = await schedule(() =>
     converse({
@@ -576,30 +780,48 @@ async function anthropicMessages(req, res, body) {
       model: cliModel(body.model),
       voiceKey: req.voice ? String((body.metadata && body.metadata.user_id) || 'default') : null,
       signal: abort.signal,
-      onDelta: body.stream ? (text) => { begin(); ev('content_block_delta', { index: 0, delta: { type: 'text_delta', text } }); } : undefined,
+      tools,
+      toolChoice: body.tool_choice,
+      onDelta: body.stream ? stream.onDelta : undefined,
     })
   );
 
+  const { text, calls } = tools ? splitToolCalls(out.result, tools) : { text: out.result, calls: [] };
+  const uses = calls.map((c) => ({ type: 'tool_use', id: `toolu_${crypto.randomBytes(12).toString('hex')}`, name: c.name, input: c.arguments }));
+  if (uses.length) log(`tool calls: ${calls.map((c) => `${c.name} ${JSON.stringify(c.arguments)}`).join(', ')}`);
+  const stopReason = uses.length ? 'tool_use' : 'end_turn';
   const inputTokens = (out.usage && out.usage.input_tokens) || 0;
   const outputTokens = (out.usage && out.usage.output_tokens) || 0;
 
   if (body.stream) {
     begin();
-    if (!out.streamed) ev('content_block_delta', { index: 0, delta: { type: 'text_delta', text: out.result } });
-    ev('content_block_stop', { index: 0 });
-    ev('message_delta', { delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { input_tokens: inputTokens, output_tokens: outputTokens } });
+    const rest = stream.rest(text);
+    if (rest) {
+      openText();
+      ev('content_block_delta', { index: 0, delta: { type: 'text_delta', text: rest } });
+    }
+    if (!uses.length) openText();
+    if (textOpen) ev('content_block_stop', { index: 0 });
+    uses.forEach((u, i) => {
+      const index = i + (textOpen ? 1 : 0);
+      ev('content_block_start', { index, content_block: { ...u, input: {} } });
+      ev('content_block_delta', { index, delta: { type: 'input_json_delta', partial_json: JSON.stringify(u.input) } });
+      ev('content_block_stop', { index });
+    });
+    ev('message_delta', { delta: { stop_reason: stopReason, stop_sequence: null }, usage: { input_tokens: inputTokens, output_tokens: outputTokens } });
     ev('message_stop', {});
     res.end();
     return;
   }
 
+  const content = [...(text || !uses.length ? [{ type: 'text', text }] : []), ...uses];
   send(res, 200, {
     id,
     type: 'message',
     role: 'assistant',
     model,
-    content: [{ type: 'text', text: out.result }],
-    stop_reason: 'end_turn',
+    content,
+    stop_reason: stopReason,
     stop_sequence: null,
     usage: { input_tokens: inputTokens, output_tokens: outputTokens },
   });

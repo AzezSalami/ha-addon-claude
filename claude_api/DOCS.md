@@ -43,8 +43,8 @@ Clients that use Anthropic's native format (LiteLLM does this for models named `
 without `/v1` (`http://<ha-host>:8099`), because the client appends `/v1/messages` itself. A doubled path such as
 `/v1//v1/messages` is tolerated.
 
-Supported: `POST /v1/chat/completions` (including `stream: true`, see below) and `GET /v1/models`.
-Tool calling and image input are not supported.
+Supported: `POST /v1/chat/completions` (including `stream: true` and tool calling, see below) and `GET /v1/models`.
+Image input is not supported.
 
 ### Streaming
 
@@ -76,6 +76,28 @@ Requests under `/voice` differ in two ways. This applies to `/v1/chat/completion
 
 All voice requests share one conversation unless the client sends a `user` field (OpenAI) or `metadata.user_id`
 (Anthropic). In a home with several voice devices, this means they usually share the same memory.
+
+## Tool calling (controlling Home Assistant)
+
+Requests that include `tools` (OpenAI `tools`, or Anthropic `tools` with an `input_schema`) get tool calls back in the
+client's own format: `tool_calls` with `finish_reason: "tool_calls"` (OpenAI), or `tool_use` blocks with
+`stop_reason: "tool_use"` (Anthropic). Streaming works too. This lets a Home Assistant conversation agent control
+devices: in Custom Conversation, choose the **Assist** API instead of "No control".
+
+How it works: the Claude CLI cannot be given a client's tools directly, so the add-on lists them in the system prompt
+and asks Claude to write each call as `<tool_call>{"name": ..., "arguments": {...}}</tool_call>`. The add-on turns that
+into a real tool call. The client runs the tool and sends the result back, and the add-on shows it to Claude as a
+`<tool_result>` block.
+
+- Claude follows this format well but not perfectly. A call to a tool that was not offered, or one whose JSON cannot be
+  read, is dropped and logged, and the reply is then returned as text.
+- Each step is a separate Claude run, so a voice command takes at least two runs (the call, then the spoken answer).
+  Turning on **Prefer handling commands locally** in your voice assistant keeps simple commands such as "turn on the
+  kitchen light" in Home Assistant itself, which is faster and uses none of your Pro limit.
+- `tool_choice` is respected: `none` hides the tools, and `required` or a named tool tells Claude it must call one.
+- Requests with tools skip the JSON clean-up described under "JSON replies".
+- On the `/voice` path, conversation memory includes tool calls: after a call, the add-on sends Claude only the tool
+  results, not the whole history again.
 
 ## YouTube links
 
@@ -155,6 +177,7 @@ Call it with `response_variable` to read `content.result` in an automation or sc
 
 ## Notes
 
-- The CLI's built-in tools (shell, file access) are disabled; this is text in, text out.
+- The CLI's built-in tools (shell, file access) are disabled. Claude can only use the tools a client sends, and only by
+  asking the client to run them (see "Tool calling").
 - Each request starts a CLI process, so expect a few seconds of latency.
 - `max_concurrent` limits parallel requests; extra ones wait in a queue.
