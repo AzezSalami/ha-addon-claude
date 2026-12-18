@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # Hard-coded Debian (glibc) base; the Supervisor's BUILD_FROM would substitute an Alpine image.
-FROM node:22-bookworm-slim
+FROM node:26-trixie-slim
 
 RUN set -eux; \
     apt-get update; \
