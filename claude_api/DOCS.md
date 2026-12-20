@@ -110,7 +110,7 @@ endpoint. Up to 3 videos per request, and each transcript is cut at 60,000 chara
 - Manual and auto-generated captions are both used. A video with no captions at all gets a note saying so, and Claude is
   not given a transcript.
 - This part covers YouTube only; see "Instagram links" and "Facebook links" below for those. YouTube sometimes blocks `yt-dlp` from server addresses, and the tool needs updating
-  from time to time: rebuilding the add-on installs the latest version.
+  from time to time: see "Updates" below.
 - Claude only sees what is said, not what is shown on screen.
 
 ## Instagram links
@@ -185,6 +185,15 @@ rest_command:
 ```
 
 Call it with `response_variable` to read `content.result` in an automation or script.
+
+## Updates
+
+The Claude CLI and `yt-dlp` are pinned to exact versions in the `Dockerfile`. Once a day a GitHub workflow looks for newer
+versions. If there is one, it builds the add-on image with it, checks that both tools start, raises the add-on version
+and publishes a GitHub release. Home Assistant then offers the update like any other, and installing it brings the new
+versions. Rebuilding the add-on without updating it keeps the pinned versions.
+
+To check right away, run **Update dependencies** from the repository's Actions tab.
 
 ## Notes
 

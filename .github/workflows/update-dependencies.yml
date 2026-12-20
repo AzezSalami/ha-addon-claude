@@ -1,0 +1,44 @@
+name: Update dependencies
+
+on:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: update-dependencies
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Look for new versions
+        id: update
+        run: bash .github/scripts/update-dependencies.sh
+
+      - name: Build the image and check that the tools start
+        if: steps.update.outputs.version
+        run: |
+          docker build -t addon-test claude_api
+          docker run --rm --entrypoint claude addon-test --version
+          docker run --rm --entrypoint yt-dlp addon-test --version
+          docker run --rm --entrypoint node addon-test --check /app/server.js
+
+      - name: Commit and release
+        if: steps.update.outputs.version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.update.outputs.version }}
+          NOTES: ${{ steps.update.outputs.notes }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "$NOTES" -m "Version to $VERSION."
+          git push origin HEAD:main
+          gh release create "v$VERSION" --target "$(git rev-parse HEAD)" --title "v$VERSION" --notes "$NOTES"
