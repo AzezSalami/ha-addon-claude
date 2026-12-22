@@ -3,7 +3,7 @@
 FROM node:26-trixie-slim
 
 # Kept up to date by .github/workflows/update-dependencies.yml.
-ARG CLAUDE_CODE_VERSION=2.1.353
+ARG CLAUDE_CODE_VERSION=2.1.355
 ARG YT_DLP_VERSION=2026.12.12
 
 RUN set -eux; \
