@@ -44,7 +44,8 @@ const API_TOKEN = process.env.API_TOKEN;
 const DEFAULT_MODEL = process.env.DEFAULT_MODEL || '';
 const TIMEOUT_MS = Number(process.env.TIMEOUT_SECONDS || 120) * 1000;
 const MAX_CONCURRENT = Number(process.env.MAX_CONCURRENT || 1);
-const MAX_BODY = 1024 * 1024;
+// Images and PDFs arrive as base64 inside the request, so this has to be generous. It is also Claude's own request limit.
+const MAX_BODY = 32 * 1024 * 1024;
 
 let running = 0;
 const queue = [];
@@ -70,17 +71,19 @@ function authorized(req) {
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let size = 0;
-    const chunks = [];
+    let chunks = [];
     req.on('data', (c) => {
       size += c.length;
       if (size > MAX_BODY) {
-        reject(Object.assign(new Error('body too large'), { status: 413 }));
-        req.destroy();
+        // The rest is read but dropped: closing the connection here would hide the 413 from the client.
+        chunks = [];
+        reject(Object.assign(new Error(`body too large (the limit is ${MAX_BODY / 1024 / 1024} MB)`), { status: 413 }));
         return;
       }
       chunks.push(c);
     });
     req.on('end', () => {
+      if (size > MAX_BODY) return;
       req.rawBody = Buffer.concat(chunks).toString('utf8');
       resolve(req.rawBody);
     });
@@ -280,7 +283,7 @@ function tidyJson(text, jsonRequested) {
 }
 
 function logBlock(label, text) {
-  const s = String(text);
+  const s = String(text).replace(/[A-Za-z0-9+/=]{1000,}/g, (m) => `(${m.length} base64 characters)`);
   const body = s.length > MAX_LOGGED_CHARS ? `${s.slice(0, MAX_LOGGED_CHARS)}\n... (${s.length - MAX_LOGGED_CHARS} more characters not shown)` : s;
   log(`${label}:\n${body}`);
 }
@@ -357,18 +360,26 @@ async function runClaude(opts) {
 
 // With onDelta, the CLI runs in stream-json mode and onDelta(text) is called for every piece of text as it is generated.
 // The promise still resolves with the complete reply. `signal` kills the process, e.g. when the client disconnects.
-function spawnClaude({ prompt, system, model, sessionId, onDelta, signal, voice, jsonSchema }) {
+function spawnClaude({ prompt, media = [], system, model, sessionId, onDelta, signal, voice, jsonSchema }) {
   return new Promise((resolve, reject) => {
     // Built-in tools are disabled: this endpoint is a plain text API, not an agent with shell access.
-    const args = ['-p', '--output-format', onDelta ? 'stream-json' : 'json', '--tools', ''];
-    if (onDelta) args.push('--verbose', '--include-partial-messages');
+    // Images and PDFs can only be given to the CLI as a stream-json message, which also requires stream-json output.
+    const events = Boolean(onDelta) || media.length > 0;
+    const args = ['-p', '--output-format', events ? 'stream-json' : 'json', '--tools', ''];
+    if (events) args.push('--verbose');
+    if (onDelta) args.push('--include-partial-messages');
+    if (media.length) args.push('--input-format', 'stream-json');
+    // Otherwise the CLI keeps copies of the pictures on disk. Voice conversations need their session to continue later.
+    if (media.length && !voice) args.push('--no-session-persistence');
+    // Without this, the CLI also spends a second request on naming the conversation.
+    const env = media.length ? { ...process.env, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' } : process.env;
     const useModel = model || DEFAULT_MODEL;
     if (useModel) args.push('--model', useModel);
     if (system) args.push(voice ? '--system-prompt' : '--append-system-prompt', system);
     if (sessionId) args.push('--resume', sessionId);
     if (jsonSchema) args.push('--json-schema', JSON.stringify(jsonSchema));
 
-    const child = spawn('claude', args, { stdio: ['pipe', 'pipe', 'pipe'], cwd: '/tmp', signal });
+    const child = spawn('claude', args, { stdio: ['pipe', 'pipe', 'pipe'], cwd: '/tmp', env, signal });
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     let out = '';
@@ -401,7 +412,7 @@ function spawnClaude({ prompt, system, model, sessionId, onDelta, signal, voice,
     };
 
     child.stdout.on('data', (d) => {
-      if (!onDelta) {
+      if (!events) {
         out += d;
         return;
       }
@@ -420,7 +431,7 @@ function spawnClaude({ prompt, system, model, sessionId, onDelta, signal, voice,
     child.on('close', (code) => {
       clearTimeout(timer);
       let parsed;
-      if (onDelta) {
+      if (events) {
         readLine(pending);
         parsed = final;
       } else {
@@ -439,7 +450,14 @@ function spawnClaude({ prompt, system, model, sessionId, onDelta, signal, voice,
       resolve({ result: parsed.result, structured: parsed.structured_output, session_id: parsed.session_id, usage: parsed.usage, cost_usd: parsed.total_cost_usd, streamed: Boolean(onDelta) });
     });
 
-    child.stdin.end(prompt);
+    // If the CLI exits before reading everything, the 'close' handler reports why.
+    child.stdin.on('error', () => {});
+    if (media.length) {
+      const content = [...media, ...(prompt.trim() ? [{ type: 'text', text: prompt }] : [])];
+      child.stdin.end(`${JSON.stringify({ type: 'user', message: { role: 'user', content } })}\n`);
+    } else {
+      child.stdin.end(prompt);
+    }
   });
 }
 
@@ -464,6 +482,45 @@ function contentText(content) {
     return content.map((p) => (typeof p === 'string' ? p : p && p.type === 'text' ? p.text : '')).join('\n');
   }
   return '';
+}
+
+// Images and PDFs in a message, as the content blocks Claude expects. Accepts OpenAI parts (image_url and file, holding a
+// data: URL) and Anthropic blocks (image and document with a base64 source).
+const IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
+function contentMedia(content) {
+  if (!Array.isArray(content)) return [];
+  const refuse = (msg) => {
+    throw Object.assign(new Error(msg), { status: 400 });
+  };
+  const blocks = [];
+  for (const p of content) {
+    if (!p) continue;
+    let type;
+    let data;
+    if (p.type === 'image_url' || p.type === 'file') {
+      const url = p.type === 'file' ? p.file && p.file.file_data : p.image_url && (p.image_url.url || p.image_url);
+      const m = /^data:([^;,]+)[^,]*;base64,/i.exec(typeof url === 'string' ? url.slice(0, 200) : '');
+      if (!m) refuse('images and files must be sent inside the request, as a base64 data: URL');
+      type = m[1];
+      data = url.slice(m[0].length);
+    } else if (p.type === 'image' || (p.type === 'document' && p.source && p.source.type !== 'text')) {
+      if (!p.source || p.source.type !== 'base64') refuse('images and documents must be sent inside the request, as base64');
+      type = p.source.media_type;
+      data = p.source.data;
+    } else {
+      continue;
+    }
+    type = String(type).toLowerCase().replace('image/jpg', 'image/jpeg');
+    if (type !== 'application/pdf' && !IMAGE_TYPES.includes(type)) {
+      refuse(`unsupported file type ${type}: use JPEG, PNG, GIF, WebP or PDF`);
+    }
+    blocks.push({ type: type === 'application/pdf' ? 'document' : 'image', source: { type: 'base64', media_type: type, data } });
+  }
+  return blocks;
+}
+
+function turnMedia(turns) {
+  return turns.flatMap((t) => t.media || []);
 }
 
 // OpenAI clients send arbitrary model names; only pass through ones the CLI understands.
@@ -637,7 +694,7 @@ async function converse({ turns, system, model, voiceKey, onDelta, signal, tools
   const fullSystem = (base) => [base, system, tools && toolPrompt(tools, toolChoice)].filter(Boolean).join('\n\n');
   const hasTools = Boolean(tools);
   if (!voiceKey) {
-    return runClaude({ prompt: flattenTurns(turns), system: fullSystem(), model, onDelta, signal, tools: hasTools, schema });
+    return runClaude({ prompt: flattenTurns(turns), media: turnMedia(turns), system: fullSystem(), model, onDelta, signal, tools: hasTools, schema });
   }
 
   let spoke = false;
@@ -657,14 +714,14 @@ async function converse({ turns, system, model, voiceKey, onDelta, signal, tools
   let out;
   if (sessionId && newTurns.length) {
     try {
-      out = await runClaude({ ...opts, prompt: flattenTurns(newTurns), sessionId });
+      out = await runClaude({ ...opts, prompt: flattenTurns(newTurns), media: turnMedia(newTurns), sessionId });
     } catch (e) {
       if (spoke || e.name === 'AbortError') throw e;
       log(`could not continue voice session, starting a new one: ${e.message}`);
       voiceSessions.delete(voiceKey);
     }
   }
-  if (!out) out = await runClaude({ ...opts, prompt: flattenTurns(turns) });
+  if (!out) out = await runClaude({ ...opts, prompt: flattenTurns(turns), media: turnMedia(turns) });
   if (VOICE_MEMORY_MS > 0 && out.session_id) voiceSessions.set(voiceKey, { id: out.session_id, at: Date.now() });
   return out;
 }
@@ -700,7 +757,7 @@ async function chatCompletions(req, res, body) {
       });
       turns.push({ role: 'Assistant', text: [contentText(m.content), ...calls].filter(Boolean).join('\n') });
     } else {
-      turns.push({ role: 'User', text: contentText(m.content) });
+      turns.push({ role: 'User', text: contentText(m.content), media: contentMedia(m.content) });
     }
   }
   const schema = requestSchema(body);
@@ -799,7 +856,7 @@ async function anthropicMessages(req, res, body) {
       if (b.type === 'tool_result') return toolResultText(toolNames.get(b.tool_use_id) || 'tool', contentText(b.content), b.is_error);
       return '';
     });
-    return { role: m.role === 'assistant' ? 'Assistant' : 'User', text: parts.filter(Boolean).join('\n') };
+    return { role: m.role === 'assistant' ? 'Assistant' : 'User', text: parts.filter(Boolean).join('\n'), media: contentMedia(m.content) };
   });
   const tools = normalizeTools(body.tools, body.tool_choice);
 

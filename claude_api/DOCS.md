@@ -44,7 +44,16 @@ without `/v1` (`http://<ha-host>:8099`), because the client appends `/v1/message
 `/v1//v1/messages` is tolerated.
 
 Supported: `POST /v1/chat/completions` (including `stream: true` and tool calling, see below) and `GET /v1/models`.
-Image input is not supported.
+
+### Images and PDFs
+
+User messages can include images (JPEG, PNG, GIF or WebP) and PDF files. They have to be sent inside the request as base64:
+
+- OpenAI format: `image_url` parts, and `file` parts with `file_data`, both holding a `data:<type>;base64,...` URL.
+- Anthropic format: `image` and `document` blocks with a `base64` source.
+
+Links to images on the web are refused with an error, and `/v1/ask` takes text only. A request can be up to 32 MB in
+total, and Claude has its own, lower limits for a single image. Images use more of your Pro limit than text does.
 
 ### Streaming
 
@@ -151,7 +160,8 @@ text. If the CLI gives no checked result, the add-on asks once more with the sch
 
 The add-on is not an AI Task provider itself: you need an integration that offers **Add AI task** and lets you set the
 server address, such as an OpenAI-compatible community integration set to use the Chat Completions API. Integrations
-that only use OpenAI's Responses API (`/v1/responses`) do not work with the add-on. Image attachments are not supported.
+that only use OpenAI's Responses API (`/v1/responses`) do not work with the add-on. Images and PDF files
+added as `attachments` are passed on to Claude, if the integration sends them.
 
 ## JSON replies
 
