@@ -203,6 +203,21 @@ const RECIPE_RULE =
   'The JSON must be exactly one Recipe object, never an array. If the text contains several recipes or parts, merge them ' +
   'into that one Recipe and keep each part as its own named section (a HowToSection in recipeInstructions, and a heading ' +
   'line such as "Crust:" in recipeIngredient).';
+// For requests that send a JSON schema (OpenAI response_format json_schema, Anthropic output_config.format), as Home
+// Assistant's AI Task does for structured data.
+function schemaRule(schema) {
+  return `The JSON must match this JSON schema exactly, with these property names: ${JSON.stringify(schema)}`;
+}
+
+// The schema a request asks the reply to follow, or null.
+function requestSchema(body) {
+  const rf = body.response_format;
+  if (rf && rf.type === 'json_schema' && rf.json_schema && typeof rf.json_schema.schema === 'object') return rf.json_schema.schema;
+  for (const f of [body.output_config && body.output_config.format, body.output_format]) {
+    if (f && f.type === 'json_schema' && f.schema && typeof f.schema === 'object') return f.schema;
+  }
+  return null;
+}
 
 // Closes strings, objects and arrays left open (for example by a cut-off reply) and drops a dangling comma.
 function repairJson(body) {
@@ -300,15 +315,35 @@ function attachRequestLog(req, res) {
 async function runClaude(opts) {
   let prompt = await withTranscripts(opts.prompt);
   // Tool requests and voice requests are never treated as JSON requests: their replies are read by the tool parser or spoken.
-  const asksForJson = CLEAN_JSON && !opts.voice && !opts.tools && JSON_REQUEST_RE.test(`${opts.system || ''}\n${opts.prompt}`);
+  const plain = !opts.voice && !opts.tools;
+  const schema = plain && opts.schema ? opts.schema : null;
+  const asksForJson = Boolean(schema) || (CLEAN_JSON && plain && JSON_REQUEST_RE.test(`${opts.system || ''}\n${opts.prompt}`));
   if (asksForJson) {
-    prompt += `\n\n${JSON_RULE}${RECIPE_REQUEST_RE.test(opts.prompt) ? ` ${RECIPE_RULE}` : ''}`;
+    const extra = schema ? schemaRule(schema) : RECIPE_REQUEST_RE.test(opts.prompt) ? RECIPE_RULE : '';
+    prompt += `\n\n${JSON_RULE}${extra ? ` ${extra}` : ''}`;
   }
   if (opts.tools) prompt += `\n\n${TOOL_REMINDER}`;
   if (LOG_MODE === 'full') logBlock('  prompt sent to claude' + (opts.system ? ` (system: ${opts.system.length} chars)` : ''), prompt);
   // JSON replies are tidied as a whole, so they cannot be streamed live: the caller then gets the finished reply.
   const onDelta = asksForJson ? undefined : opts.onDelta;
-  const out = await spawnClaude({ ...opts, prompt, onDelta });
+  let out;
+  if (schema) {
+    // The CLI checks the reply against the schema itself. If that gives no result, the schema in the prompt still applies.
+    try {
+      out = await spawnClaude({ ...opts, prompt, onDelta, jsonSchema: schema });
+    } catch (e) {
+      if (e.name === 'AbortError' || e.status === 504) throw e;
+      log(`structured output failed, retrying with the schema in the prompt only: ${e.message}`);
+    }
+    if (out && out.structured !== undefined) {
+      out.result = JSON.stringify(out.structured);
+      log('reply checked against the request\'s JSON schema');
+    } else {
+      if (out) log('the CLI returned no structured output; retrying with the schema in the prompt only');
+      out = null;
+    }
+  }
+  if (!out) out = await spawnClaude({ ...opts, prompt, onDelta });
   if (LOG_MODE === 'full') logBlock('  raw reply from claude', out.result);
   if (!out.streamed && !opts.voice && !opts.tools && CLEAN_JSON && typeof out.result === 'string') {
     const tidy = tidyJson(out.result, asksForJson);
@@ -322,7 +357,7 @@ async function runClaude(opts) {
 
 // With onDelta, the CLI runs in stream-json mode and onDelta(text) is called for every piece of text as it is generated.
 // The promise still resolves with the complete reply. `signal` kills the process, e.g. when the client disconnects.
-function spawnClaude({ prompt, system, model, sessionId, onDelta, signal, voice }) {
+function spawnClaude({ prompt, system, model, sessionId, onDelta, signal, voice, jsonSchema }) {
   return new Promise((resolve, reject) => {
     // Built-in tools are disabled: this endpoint is a plain text API, not an agent with shell access.
     const args = ['-p', '--output-format', onDelta ? 'stream-json' : 'json', '--tools', ''];
@@ -331,6 +366,7 @@ function spawnClaude({ prompt, system, model, sessionId, onDelta, signal, voice 
     if (useModel) args.push('--model', useModel);
     if (system) args.push(voice ? '--system-prompt' : '--append-system-prompt', system);
     if (sessionId) args.push('--resume', sessionId);
+    if (jsonSchema) args.push('--json-schema', JSON.stringify(jsonSchema));
 
     const child = spawn('claude', args, { stdio: ['pipe', 'pipe', 'pipe'], cwd: '/tmp', signal });
     child.stdout.setEncoding('utf8');
@@ -400,7 +436,7 @@ function spawnClaude({ prompt, system, model, sessionId, onDelta, signal, voice 
       if (parsed.is_error) {
         return reject(Object.assign(new Error(String(parsed.result || 'claude error').slice(0, 500)), { status: 502 }));
       }
-      resolve({ result: parsed.result, session_id: parsed.session_id, usage: parsed.usage, cost_usd: parsed.total_cost_usd, streamed: Boolean(onDelta) });
+      resolve({ result: parsed.result, structured: parsed.structured_output, session_id: parsed.session_id, usage: parsed.usage, cost_usd: parsed.total_cost_usd, streamed: Boolean(onDelta) });
     });
 
     child.stdin.end(prompt);
@@ -597,11 +633,11 @@ function activeVoiceSession(key) {
 // Plain requests send the whole history they were given. Voice requests continue the stored CLI session while it is
 // fresh, sending only what came after Claude's last turn (the new question, or the results of the tools it called), so
 // the conversation survives clients that forget or send no history.
-async function converse({ turns, system, model, voiceKey, onDelta, signal, tools, toolChoice }) {
+async function converse({ turns, system, model, voiceKey, onDelta, signal, tools, toolChoice, schema }) {
   const fullSystem = (base) => [base, system, tools && toolPrompt(tools, toolChoice)].filter(Boolean).join('\n\n');
   const hasTools = Boolean(tools);
   if (!voiceKey) {
-    return runClaude({ prompt: flattenTurns(turns), system: fullSystem(), model, onDelta, signal, tools: hasTools });
+    return runClaude({ prompt: flattenTurns(turns), system: fullSystem(), model, onDelta, signal, tools: hasTools, schema });
   }
 
   let spoke = false;
@@ -667,8 +703,9 @@ async function chatCompletions(req, res, body) {
       turns.push({ role: 'User', text: contentText(m.content) });
     }
   }
+  const schema = requestSchema(body);
   const wantsJson = body.response_format && body.response_format.type !== 'text';
-  if (wantsJson) systems.push('Respond with only valid JSON, no markdown fences and no commentary.');
+  if (wantsJson && !schema) systems.push('Respond with only valid JSON, no markdown fences and no commentary.');
   const tools = normalizeTools(body.tools, body.tool_choice);
 
   const id = `chatcmpl-${crypto.randomBytes(8).toString('hex')}`;
@@ -701,6 +738,7 @@ async function chatCompletions(req, res, body) {
       signal: abort.signal,
       tools,
       toolChoice: body.tool_choice,
+      schema: requestSchema(body),
       onDelta: body.stream ? stream.onDelta : undefined,
     })
   );
@@ -802,6 +840,7 @@ async function anthropicMessages(req, res, body) {
       signal: abort.signal,
       tools,
       toolChoice: body.tool_choice,
+      schema: requestSchema(body),
       onDelta: body.stream ? stream.onDelta : undefined,
     })
   );

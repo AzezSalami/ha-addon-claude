@@ -142,6 +142,17 @@ the post's **caption** with `yt-dlp` and appends it to the prompt, the same way 
 - Public reels normally work without a login. For posts that need one, save cookies exported from a throwaway account
   as `facebook_cookies.txt` in the add-on config folder, following the same steps as for Instagram.
 
+## AI Task (structured data)
+
+Home Assistant's `ai_task.generate_data` action can ask for structured data with `structure`. The integration then sends
+a JSON schema with the request (OpenAI `response_format` of type `json_schema`, or Anthropic `output_config.format`).
+The add-on passes that schema to the Claude CLI, which checks the reply against it, and returns the result as the reply
+text. If the CLI gives no checked result, the add-on asks once more with the schema written into the prompt.
+
+The add-on is not an AI Task provider itself: you need an integration that offers **Add AI task** and lets you set the
+server address, such as an OpenAI-compatible community integration set to use the Chat Completions API. Integrations
+that only use OpenAI's Responses API (`/v1/responses`) do not work with the add-on. Image attachments are not supported.
+
 ## JSON replies
 
 Apps like Tandoor's AI import expect the reply to be one JSON object. With `clean_json_replies` on (the default):
