@@ -24,6 +24,7 @@ const INSTAGRAM_COOKIES = process.env.INSTAGRAM_COOKIES_FILE || '/config/instagr
 const INSTAGRAM_RE = /instagram\.com\/(?:[\w.]+\/)?(reels?|p|tv)\/([\w-]+)/gi;
 const FETCH_FACEBOOK = process.env.FETCH_FACEBOOK === 'true';
 const FACEBOOK_COOKIES = process.env.FACEBOOK_COOKIES_FILE || '/config/facebook_cookies.txt';
+const CONNECTORS_FILE = process.env.CONNECTORS_FILE || '/config/connectors.json';
 // Reel and video links only. Each entry rebuilds the URL given to yt-dlp from the id it matched.
 const FACEBOOK_LINKS = [
   [/facebook\.com\/share\/([rv])\/([\w-]+)/gi, (m) => `https://www.facebook.com/share/${m[1].toLowerCase()}/${m[2]}/`],
@@ -358,11 +359,80 @@ async function runClaude(opts) {
   return out;
 }
 
+// Connectors (MCP servers) Claude may use. They come from the add-on options (remote servers with an address and an
+// optional key) and from connectors.json in the add-on config folder, in the CLI's own {"mcpServers": {...}} format,
+// which also allows local servers. connectors.json is read on every request, so its changes apply without a restart;
+// an option with the same name as a server in the file wins. Other MCP configuration is always ignored, and every
+// tool of a listed server is allowed without asking.
+const CONNECTOR_NAME_RE = /^[\w-]+$/;
+const connectorsFromOptions = (() => {
+  const servers = {};
+  let list = [];
+  try {
+    list = JSON.parse(process.env.CONNECTORS_OPTION || '[]');
+  } catch {
+    log('could not read the connectors option');
+  }
+  for (const c of Array.isArray(list) ? list : []) {
+    if (!c || !CONNECTOR_NAME_RE.test(c.name || '') || !/^https?:\/\//i.test(c.url || '')) {
+      log(`connector option "${(c && c.name) || ''}" skipped: it needs a name (letters, digits, _ and -) and an http(s) address`);
+      continue;
+    }
+    const server = { type: c.transport === 'sse' ? 'sse' : 'http', url: c.url };
+    if (c.token) {
+      const header = (c.header || '').trim();
+      server.headers = header ? { [header]: c.token } : { Authorization: `Bearer ${c.token}` };
+    }
+    servers[c.name] = server;
+  }
+  return servers;
+})();
+// The CLI is given one merged file, written to a private temporary file because it can hold keys.
+const CONNECTORS_MERGED = join(os.tmpdir(), 'claude_api_connectors.json');
+let connectorsSeen = null;
+
+function connectorsFromFile() {
+  let text = '';
+  try {
+    text = fs.readFileSync(CONNECTORS_FILE, 'utf8');
+  } catch {
+    return { servers: {}, text };
+  }
+  if (!text.trim()) return { servers: {}, text };
+  try {
+    const servers = JSON.parse(text).mcpServers;
+    if (!servers || typeof servers !== 'object' || Array.isArray(servers)) throw new Error('it has no "mcpServers" object');
+    const bad = Object.keys(servers).filter((n) => !CONNECTOR_NAME_RE.test(n));
+    if (bad.length) throw new Error(`server names may only use letters, digits, _ and -: ${bad.join(', ')}`);
+    return { servers, text };
+  } catch (e) {
+    return { servers: {}, text, problem: e.message };
+  }
+}
+
+function connectorArgs() {
+  const file = connectorsFromFile();
+  const servers = { ...file.servers, ...connectorsFromOptions };
+  const names = Object.keys(servers);
+  const merged = JSON.stringify({ mcpServers: servers });
+  if (merged + file.text !== connectorsSeen) {
+    connectorsSeen = merged + file.text;
+    if (file.problem) log(`connectors.json is not used: ${file.problem}`);
+    if (names.length) {
+      fs.writeFileSync(CONNECTORS_MERGED, merged, { mode: 0o600 });
+      log(`connectors: ${names.join(', ')}`);
+    }
+  }
+  if (!names.length) return ['--strict-mcp-config'];
+  return ['--mcp-config', CONNECTORS_MERGED, '--strict-mcp-config', '--allowedTools', names.map((n) => `mcp__${n}`).join(',')];
+}
+
 // With onDelta, the CLI runs in stream-json mode and onDelta(text) is called for every piece of text as it is generated.
 // The promise still resolves with the complete reply. `signal` kills the process, e.g. when the client disconnects.
 function spawnClaude({ prompt, media = [], system, model, sessionId, onDelta, signal, voice, jsonSchema }) {
   return new Promise((resolve, reject) => {
-    // Built-in tools are disabled: this endpoint is a plain text API, not an agent with shell access.
+    // Built-in tools are disabled: this endpoint is not an agent with shell or file access. Connectors, if set up, are
+    // the only tools the CLI itself can use.
     // Images and PDFs can only be given to the CLI as a stream-json message, which also requires stream-json output.
     const events = Boolean(onDelta) || media.length > 0;
     const args = ['-p', '--output-format', events ? 'stream-json' : 'json', '--tools', ''];
@@ -378,6 +448,7 @@ function spawnClaude({ prompt, media = [], system, model, sessionId, onDelta, si
     if (system) args.push(voice ? '--system-prompt' : '--append-system-prompt', system);
     if (sessionId) args.push('--resume', sessionId);
     if (jsonSchema) args.push('--json-schema', JSON.stringify(jsonSchema));
+    args.push(...connectorArgs());
 
     const child = spawn('claude', args, { stdio: ['pipe', 'pipe', 'pipe'], cwd: '/tmp', env, signal });
     child.stdout.setEncoding('utf8');

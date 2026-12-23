@@ -151,6 +151,57 @@ the post's **caption** with `yt-dlp` and appends it to the prompt, the same way 
 - Public reels normally work without a login. For posts that need one, save cookies exported from a throwaway account
   as `facebook_cookies.txt` in the add-on config folder, following the same steps as for Instagram.
 
+## Connectors (MCP servers)
+
+Connectors give Claude extra tools, such as a search service or an image generator. They are MCP servers, and are set
+up in the add-on's **Configuration** tab under `connectors`. Each entry has:
+
+- `name`: your name for it, using only letters, digits, `_` and `-`.
+- `url`: the service's MCP address, for example `https://example.com/mcp`.
+- `token` (optional): the service's key. It is sent as `Authorization: Bearer <token>`.
+- `header` (optional): the header to send the key in instead, for services that want for example `x-api-key`. The key
+  is then sent as it is, without `Bearer`.
+- `transport` (optional): `http` (the default) or `sse`, for older services that only offer server-sent events.
+
+In YAML mode, the list looks like this:
+
+```yaml
+connectors:
+  - name: my-service
+    url: https://example.com/mcp
+    token: <your key>
+```
+
+Changes in the Configuration tab apply after the add-on restarts, which Home Assistant offers when you save.
+
+For local servers started as a program (for example an `npx` package), or settings the form does not offer, use a file
+named `connectors.json` in the add-on config folder (`/addon_configs/<id>_claude_api/`), in the format Claude Code uses:
+
+```json
+{
+  "mcpServers": {
+    "local-tool": {
+      "command": "npx",
+      "args": ["-y", "<some-mcp-package>"]
+    }
+  }
+}
+```
+
+The file is read on every request, so its changes apply without a restart. Both are used together; when a name is in
+both, the Configuration tab wins. The add-on log lists the connectors it found, or says why an entry or the file was
+not used.
+
+- Claude may use every tool of every connector, without asking, on every request: Tandoor imports, voice and
+  automations alike. Text Claude reads, such as an Instagram caption or a web page, could try to make it misuse a tool,
+  so only add services whose tools you are comfortable with that.
+- A connector that cannot be reached is skipped; the others still work.
+- Use services that accept a key in a header. Sign-in in a browser window (OAuth) is not possible inside the add-on.
+- Connectors you added in the Claude apps or on claude.ai are not used here; add the service here instead, if it offers
+  an MCP address and a key.
+- Using tools takes extra time, so raise `timeout_seconds` if requests start timing out.
+- Replies are still text only: a connector that makes an image gives Claude a link or description, not a picture file.
+
 ## AI Task (structured data)
 
 Home Assistant's `ai_task.generate_data` action can ask for structured data with `structure`. The integration then sends
@@ -218,7 +269,7 @@ To check right away, run **Update dependencies** from the repository's Actions t
 
 ## Notes
 
-- The CLI's built-in tools (shell, file access) are disabled. Claude can only use the tools a client sends, and only by
+- The CLI's built-in tools (shell, file access) are disabled. Apart from connectors (see "Connectors"), Claude can only use the tools a client sends, and only by
   asking the client to run them (see "Tool calling").
 - Each request starts a CLI process, so expect a few seconds of latency.
 - `max_concurrent` limits parallel requests; extra ones wait in a queue.

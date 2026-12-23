@@ -18,6 +18,7 @@ export FETCH_INSTAGRAM="$(jq -r '.fetch_instagram_captions' "$OPTIONS")"
 export FETCH_FACEBOOK="$(jq -r '.fetch_facebook_captions // true' "$OPTIONS")"
 export VOICE_INSTRUCTIONS="$(jq -r '.voice_instructions // ""' "$OPTIONS")"
 export VOICE_MEMORY_MINUTES="$(jq -r '.voice_memory_minutes' "$OPTIONS")"
+export CONNECTORS_OPTION="$(jq -c '.connectors // []' "$OPTIONS")"
 export CAPTION_LANGS="$(jq -r '.caption_languages // "en.*"' "$OPTIONS")"
 
 OAUTH_TOKEN="$(jq -r '.oauth_token // ""' "$OPTIONS")"

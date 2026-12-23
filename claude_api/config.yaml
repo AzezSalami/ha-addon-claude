@@ -1,5 +1,5 @@
 name: Claude API
-version: "0.14.0"
+version: "0.15.0"
 slug: claude_api
 description: Local HTTP API in front of the Claude Code CLI, using your own Claude Pro login.
 url: https://github.com/AzezSalami/ha-addon-claude
@@ -28,6 +28,7 @@ options:
   log_requests: "off"
   voice_instructions: ""
   voice_memory_minutes: 10
+  connectors: []
 schema:
   api_token: password
   oauth_token: password?
@@ -42,3 +43,9 @@ schema:
   log_requests: list(off|summary|full)
   voice_instructions: str?
   voice_memory_minutes: int(0,1440)
+  connectors:
+    - name: match(^[A-Za-z0-9_-]+$)
+      url: url
+      token: password?
+      header: str?
+      transport: list(http|sse)?
